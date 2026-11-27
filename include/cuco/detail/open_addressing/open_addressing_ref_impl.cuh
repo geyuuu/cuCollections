@@ -1386,6 +1386,43 @@ class open_addressing_ref_impl
   template <class ProbeKey, class CallbackOp>
   __device__ void for_each(ProbeKey key, CallbackOp&& callback_op) const noexcept
   {
+    this->template for_each_impl<false>(key, cuda::std::forward<CallbackOp>(callback_op));
+  }
+
+  /**
+   * @brief For a given key, applies the function object `callback_op` to a mutable iterator
+   * pointing to each corresponding match found in the container.
+   *
+   * @note The return value of `callback_op`, if any, is ignored.
+   *
+   * @note `callback_op` must not modify the key of the slot.
+   *
+   * @tparam ProbeKey Probe key type
+   * @tparam CallbackOp Type of unary callback function object accepting an `iterator`
+   *
+   * @param key The key to search for
+   * @param callback_op Function to apply to every matched slot
+   */
+  template <class ProbeKey, class CallbackOp>
+  __device__ void for_each_mutable(ProbeKey key, CallbackOp&& callback_op) const noexcept
+  {
+    this->template for_each_impl<true>(key, cuda::std::forward<CallbackOp>(callback_op));
+  }
+
+  /**
+   * @brief Shared implementation of the scalar `for_each` and `for_each_mutable`.
+   *
+   * @tparam IsMutable If `true`, passes an `iterator` to the matched slot to `callback_op`,
+   * otherwise passes a copy of the matched slot
+   * @tparam ProbeKey Probe key type
+   * @tparam CallbackOp Type of unary callback function object
+   *
+   * @param key The key to search for
+   * @param callback_op Function to apply to every matched slot
+   */
+  template <bool IsMutable, class ProbeKey, class CallbackOp>
+  __device__ void for_each_impl(ProbeKey key, CallbackOp&& callback_op) const noexcept
+  {
     static_assert(cg_size == 1, "Non-CG operation is incompatible with the current probing scheme");
 #if defined(CUCO_DEBUG)
     this->debug_assert_valid_probe_key(key);
@@ -1408,7 +1445,11 @@ class open_addressing_ref_impl
               break;
             }
             case detail::equal_result::EQUAL: {
-              callback_op(bucket_slots[i()]);
+              if constexpr (IsMutable) {
+                callback_op(iterator{this->get_slot_ptr(*probing_iter, i())});
+              } else {
+                callback_op(bucket_slots[i()]);
+              }
               if constexpr (not allows_duplicates) { should_return = true; }
               break;
             }
@@ -1447,6 +1488,57 @@ class open_addressing_ref_impl
                            ProbeKey key,
                            CallbackOp&& callback_op) const noexcept
   {
+    this->template for_each_impl<false>(group, key, cuda::std::forward<CallbackOp>(callback_op));
+  }
+
+  /**
+   * @brief For a given key, applies the function object `callback_op` to a mutable iterator
+   * pointing to each corresponding match found in the container.
+   *
+   * @note This function uses cooperative group semantics, meaning that any thread may call the
+   * callback if it finds a matching element. If multiple elements are found within the same group,
+   * each thread with a match will call the callback with its associated element.
+   *
+   * @note The return value of `callback_op`, if any, is ignored.
+   *
+   * @note `callback_op` must not modify the key of the slot.
+   *
+   * @note Synchronizing `group` within `callback_op` is undefined behavior.
+   *
+   * @tparam ProbeKey Probe key type
+   * @tparam CallbackOp Type of unary callback function object accepting an `iterator`
+   * @tparam ParentCG Type of parent Cooperative Group
+   *
+   * @param group The Cooperative Group used to perform this operation
+   * @param key The key to search for
+   * @param callback_op Function to apply to every matched slot
+   */
+  template <class ProbeKey, class CallbackOp, typename ParentCG>
+  __device__ void for_each_mutable(cooperative_groups::thread_block_tile<cg_size, ParentCG> group,
+                                   ProbeKey key,
+                                   CallbackOp&& callback_op) const noexcept
+  {
+    this->template for_each_impl<true>(group, key, cuda::std::forward<CallbackOp>(callback_op));
+  }
+
+  /**
+   * @brief Shared implementation of the cooperative `for_each` and `for_each_mutable`.
+   *
+   * @tparam IsMutable If `true`, passes an `iterator` to the matched slot to `callback_op`,
+   * otherwise passes a copy of the matched slot
+   * @tparam ProbeKey Probe key type
+   * @tparam CallbackOp Type of unary callback function object
+   * @tparam ParentCG Type of parent Cooperative Group
+   *
+   * @param group The Cooperative Group used to perform this operation
+   * @param key The key to search for
+   * @param callback_op Function to apply to every matched slot
+   */
+  template <bool IsMutable, class ProbeKey, class CallbackOp, typename ParentCG>
+  __device__ void for_each_impl(cooperative_groups::thread_block_tile<cg_size, ParentCG> group,
+                                ProbeKey key,
+                                CallbackOp&& callback_op) const noexcept
+  {
 #if defined(CUCO_DEBUG)
     this->debug_assert_valid_probe_key(key);
 #endif
@@ -1467,7 +1559,11 @@ class open_addressing_ref_impl
             continue;
           }
           case detail::equal_result::EQUAL: {
-            callback_op(bucket_slots[i]);
+            if constexpr (IsMutable) {
+              callback_op(iterator{this->get_slot_ptr(*probing_iter, i)});
+            } else {
+              callback_op(bucket_slots[i]);
+            }
             if constexpr (not allows_duplicates) { should_return = true; }
             continue;
           }
@@ -1517,6 +1613,72 @@ class open_addressing_ref_impl
                            CallbackOp&& callback_op,
                            SyncOp&& sync_op) const noexcept
   {
+    this->template for_each_impl<false>(
+      group, key, cuda::std::forward<CallbackOp>(callback_op), cuda::std::forward<SyncOp>(sync_op));
+  }
+
+  /**
+   * @brief Applies the function object `callback_op` to a mutable iterator pointing to every slot
+   * in the container with key equivalent to the probe key and can additionally perform work that
+   * requires synchronizing the Cooperative Group performing this operation.
+   *
+   * @note This function uses cooperative group semantics, meaning that any thread may call the
+   * callback if it finds a matching element. If multiple elements are found within the same group,
+   * each thread with a match will call the callback with its associated element.
+   *
+   * @note Synchronizing `group` within `callback_op` is undefined behavior.
+   *
+   * @note The return value of `callback_op`, if any, is ignored.
+   *
+   * @note `callback_op` must not modify the key of the slot.
+   *
+   * @note The `sync_op` function can be used to perform work that requires synchronizing threads in
+   * `group` inbetween probing steps, where the number of probing steps performed between
+   * synchronization points is capped by `bucket_size * cg_size`. The functor will be called right
+   * after the current probing bucket has been traversed.
+   *
+   * @tparam ProbeKey Probe key type
+   * @tparam CallbackOp Type of unary callback function object accepting an `iterator`
+   * @tparam SyncOp Type of function object which accepts the current `group` object
+   * @tparam ParentCG Type of parent Cooperative Group
+   *
+   * @param group The Cooperative Group used to perform this operation
+   * @param key The key to search for
+   * @param callback_op Function to apply to every matched slot
+   * @param sync_op Function that is allowed to synchronize `group` inbetween probing buckets
+   */
+  template <class ProbeKey, class CallbackOp, class SyncOp, typename ParentCG>
+  __device__ void for_each_mutable(cooperative_groups::thread_block_tile<cg_size, ParentCG> group,
+                                   ProbeKey key,
+                                   CallbackOp&& callback_op,
+                                   SyncOp&& sync_op) const noexcept
+  {
+    this->template for_each_impl<true>(
+      group, key, cuda::std::forward<CallbackOp>(callback_op), cuda::std::forward<SyncOp>(sync_op));
+  }
+
+  /**
+   * @brief Shared implementation of the synchronized cooperative `for_each` and
+   * `for_each_mutable`.
+   *
+   * @tparam IsMutable If `true`, passes an `iterator` to the matched slot to `callback_op`,
+   * otherwise passes a copy of the matched slot
+   * @tparam ProbeKey Probe key type
+   * @tparam CallbackOp Type of unary callback function object
+   * @tparam SyncOp Type of function object which accepts the current `group` object
+   * @tparam ParentCG Type of parent Cooperative Group
+   *
+   * @param group The Cooperative Group used to perform this operation
+   * @param key The key to search for
+   * @param callback_op Function to apply to every matched slot
+   * @param sync_op Function that is allowed to synchronize `group` inbetween probing buckets
+   */
+  template <bool IsMutable, class ProbeKey, class CallbackOp, class SyncOp, typename ParentCG>
+  __device__ void for_each_impl(cooperative_groups::thread_block_tile<cg_size, ParentCG> group,
+                                ProbeKey key,
+                                CallbackOp&& callback_op,
+                                SyncOp&& sync_op) const noexcept
+  {
 #if defined(CUCO_DEBUG)
     this->debug_assert_valid_probe_key(key);
 #endif
@@ -1537,7 +1699,11 @@ class open_addressing_ref_impl
             continue;
           }
           case detail::equal_result::EQUAL: {
-            callback_op(bucket_slots[i]);
+            if constexpr (IsMutable) {
+              callback_op(iterator{this->get_slot_ptr(*probing_iter, i)});
+            } else {
+              callback_op(bucket_slots[i]);
+            }
             continue;
           }
           default: {

@@ -655,6 +655,129 @@ template <typename Key,
           typename StorageRef,
           typename... Operators>
 class operator_impl<
+  op::for_each_mutable_tag,
+  static_multimap_ref<Key, T, Scope, KeyEqual, ProbingScheme, StorageRef, Operators...>> {
+  using base_type = static_multimap_ref<Key, T, Scope, KeyEqual, ProbingScheme, StorageRef>;
+  using ref_type =
+    static_multimap_ref<Key, T, Scope, KeyEqual, ProbingScheme, StorageRef, Operators...>;
+
+  static constexpr auto cg_size = base_type::cg_size;
+
+ public:
+  /**
+   * @brief Executes a callback on a mutable iterator to every element in the container with key
+   * equivalent to the probe key.
+   *
+   * @note Passes an un-incrementable, mutable `iterator` to the element whose key is equivalent to
+   * `key` to the callback. The callback may update the payload in place (`it->second`), but must
+   * not modify the key (`it->first`).
+   *
+   * @note Payload updates are not synchronized by the container. If the same element can be
+   * updated by multiple threads concurrently, the callback must use atomic operations.
+   *
+   * @tparam ProbeKey Probe key type
+   * @tparam CallbackOp Unary callback functor or device lambda accepting an `iterator`
+   *
+   * @param key The key to search for
+   * @param callback_op Function to call on every element found
+   */
+  template <class ProbeKey, class CallbackOp>
+  __device__ void for_each_mutable(ProbeKey key, CallbackOp&& callback_op) noexcept
+  {
+    // CRTP: cast `this` to the actual ref type
+    auto& ref_ = static_cast<ref_type&>(*this);
+    ref_.impl_.for_each_mutable(key, cuda::std::forward<CallbackOp>(callback_op));
+  }
+
+  /**
+   * @brief Executes a callback on a mutable iterator to every element in the container with key
+   * equivalent to the probe key.
+   *
+   * @note Passes an un-incrementable, mutable `iterator` to the element whose key is equivalent to
+   * `key` to the callback. The callback may update the payload in place (`it->second`), but must
+   * not modify the key (`it->first`).
+   *
+   * @note Payload updates are not synchronized by the container. If the same element can be
+   * updated by multiple threads concurrently, the callback must use atomic operations.
+   *
+   * @note This function uses cooperative group semantics, meaning that any thread may call the
+   * callback if it finds a matching element. If multiple elements are found within the same group,
+   * each thread with a match will call the callback with its associated element.
+   *
+   * @note Synchronizing `group` within `callback_op` is undefined behavior.
+   *
+   * @tparam ProbeKey Probe key type
+   * @tparam CallbackOp Unary callback functor or device lambda accepting an `iterator`
+   * @tparam ParentCG Type of parent Cooperative Group
+   *
+   * @param group The Cooperative Group used to perform this operation
+   * @param key The key to search for
+   * @param callback_op Function to call on every element found
+   */
+  template <class ProbeKey, class CallbackOp, typename ParentCG>
+  __device__ void for_each_mutable(cooperative_groups::thread_block_tile<cg_size, ParentCG> group,
+                                   ProbeKey key,
+                                   CallbackOp&& callback_op) noexcept
+  {
+    // CRTP: cast `this` to the actual ref type
+    auto& ref_ = static_cast<ref_type&>(*this);
+    ref_.impl_.for_each_mutable(group, key, cuda::std::forward<CallbackOp>(callback_op));
+  }
+
+  /**
+   * @brief Executes a callback on a mutable iterator to every element in the container with key
+   * equivalent to the probe key and can additionally perform work that requires synchronizing the
+   * Cooperative Group performing this operation.
+   *
+   * @note Passes an un-incrementable, mutable `iterator` to the element whose key is equivalent to
+   * `key` to the callback. The callback may update the payload in place (`it->second`), but must
+   * not modify the key (`it->first`).
+   *
+   * @note Payload updates are not synchronized by the container. If the same element can be
+   * updated by multiple threads concurrently, the callback must use atomic operations.
+   *
+   * @note This function uses cooperative group semantics, meaning that any thread may call the
+   * callback if it finds a matching element. If multiple elements are found within the same group,
+   * each thread with a match will call the callback with its associated element.
+   *
+   * @note Synchronizing `group` within `callback_op` is undefined behavior.
+   *
+   * @note The `sync_op` function can be used to perform work that requires synchronizing threads in
+   * `group` inbetween probing steps, where the number of probing steps performed between
+   * synchronization points is capped by `bucket_size * cg_size`. The functor will be called right
+   * after the current probing bucket has been traversed.
+   *
+   * @tparam ProbeKey Probe key type
+   * @tparam CallbackOp Unary callback functor or device lambda accepting an `iterator`
+   * @tparam SyncOp Functor or device lambda which accepts the current `group` object
+   * @tparam ParentCG Type of parent Cooperative Group
+   *
+   * @param group The Cooperative Group used to perform this operation
+   * @param key The key to search for
+   * @param callback_op Function to call on every element found
+   * @param sync_op Function that is allowed to synchronize `group` inbetween probing buckets
+   */
+  template <class ProbeKey, class CallbackOp, class SyncOp, typename ParentCG>
+  __device__ void for_each_mutable(cooperative_groups::thread_block_tile<cg_size, ParentCG> group,
+                                   ProbeKey key,
+                                   CallbackOp&& callback_op,
+                                   SyncOp&& sync_op) noexcept
+  {
+    // CRTP: cast `this` to the actual ref type
+    auto& ref_ = static_cast<ref_type&>(*this);
+    ref_.impl_.for_each_mutable(
+      group, key, cuda::std::forward<CallbackOp>(callback_op), cuda::std::forward<SyncOp>(sync_op));
+  }
+};
+
+template <typename Key,
+          typename T,
+          cuda::thread_scope Scope,
+          typename KeyEqual,
+          typename ProbingScheme,
+          typename StorageRef,
+          typename... Operators>
+class operator_impl<
   op::find_tag,
   static_multimap_ref<Key, T, Scope, KeyEqual, ProbingScheme, StorageRef, Operators...>> {
   using base_type = static_multimap_ref<Key, T, Scope, KeyEqual, ProbingScheme, StorageRef>;

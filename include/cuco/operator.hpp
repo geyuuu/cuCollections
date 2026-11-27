@@ -33,6 +33,8 @@ namespace cuco {
  * - `retrieve`: Retrieves all matching elements in the container for a given key
  * - `for_each`: Applies a user-defined function to each element in the container (or for a given
  * key)
+ * - `for_each_mutable`: Applies a user-defined function to a mutable iterator of each element with
+ * a given key, allowing in-place payload updates
  *
  */
 inline namespace op {
@@ -396,6 +398,57 @@ struct retrieve_tag {
  */
 struct for_each_tag {
 } inline constexpr for_each;  ///< `cuco::for_each` operator
+
+/**
+ * @brief Tag type for `for_each_mutable` operator
+ *
+ * Same as `for_each`, except that `callback_op` receives a mutable, un-incrementable `iterator`
+ * pointing to the matched slot in the container (instead of a copy of the slot), which allows the
+ * callback to update the payload of every element whose key is equivalent to the probe key in
+ * place.
+ *
+ * @note `callback_op` must not modify the key of a slot.
+ *
+ * @note The container does not synchronize payload updates. If the same slot can be updated by
+ * multiple threads concurrently (e.g., the same key is probed more than once), the callback must
+ * use atomic operations (e.g., `cuda::atomic_ref`) on the fields it modifies.
+ *
+ * @note Running `for_each_mutable` concurrently with insertions of the same key is undefined
+ * behavior.
+ *
+ * @note Synchronizing `group` within `callback_op` is undefined behavior.
+ *
+ * API Signature:
+ * ```cpp
+ * template <class ProbeKey, class CallbackOp>
+ * __device__ void for_each_mutable(ProbeKey const& key, CallbackOp&& callback_op) noexcept
+ *
+ * template <class ProbeKey, class CallbackOp, typename ParentCG>
+ * __device__ void for_each_mutable(cooperative_groups::thread_block_tile<cg_size, ParentCG> group,
+ *                                  ProbeKey const& key,
+ *                                  CallbackOp&& callback_op) noexcept
+ *
+ * template <class ProbeKey, class CallbackOp, class SyncOp, typename ParentCG>
+ * __device__ void for_each_mutable(cooperative_groups::thread_block_tile<cg_size, ParentCG> group,
+ *                                  ProbeKey const& key,
+ *                                  CallbackOp&& callback_op,
+ *                                  SyncOp&& sync_op) noexcept
+ * ```
+ *
+ * Where:
+ * @see @tparam ProbeKey Probe key type
+ * @see @tparam CallbackOp Type of unary callback function object accepting an `iterator`
+ * @see @tparam SyncOp Functor or device lambda which accepts the current `group` object
+ * @see @tparam ParentCG Type of parent Cooperative Group
+ *
+ * @see @param group The Cooperative Group used to perform this operation
+ * @see @param key The key to search for
+ * @see @param callback_op Function to call with an `iterator` to every element found
+ * @see @param sync_op Function that is allowed to synchronize `group` inbetween probing buckets
+ *
+ */
+struct for_each_mutable_tag {
+} inline constexpr for_each_mutable;  ///< `cuco::for_each_mutable` operator
 
 }  // namespace op
 }  // namespace cuco
