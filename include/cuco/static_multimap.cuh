@@ -342,6 +342,65 @@ class static_multimap {
                        cuda::stream_ref stream = cuda::stream_ref{cudaStream_t{nullptr}}) noexcept;
 
   /**
+   * @brief Erases all elements whose key is equivalent to any key in the range `[first, last)`.
+   *
+   * @note For each key `k` in `[first, last)`, removes every element with key `k` (i.e., all
+   * `count(k)` key/value pairs) from the multimap. If `k` is not present, this has no effect.
+   * Duplicate keys in `[first, last)` are allowed.
+   *
+   * @note This function synchronizes `stream`.
+   *
+   * @note Side-effects:
+   *  - `contains(k) == false`
+   *  - `count(k) == 0`
+   *  - `size()` is reduced by the total number of erased elements
+   *  - Erased slots can be reused by subsequent insertions
+   *
+   * @tparam InputIt Device accessible input iterator whose `value_type` is
+   * convertible to the multimap's `key_type`
+   *
+   * @param first Beginning of the sequence of keys
+   * @param last End of the sequence of keys
+   * @param stream CUDA stream used for the operation
+   *
+   * @throw std::logic_error if a unique erased key sentinel value was not provided at
+   * construction
+   */
+  template <typename InputIt>
+  void erase(InputIt first,
+             InputIt last,
+             cuda::stream_ref stream = cuda::stream_ref{cudaStream_t{nullptr}});
+
+  /**
+   * @brief Asynchronously erases all elements whose key is equivalent to any key in the range
+   * `[first, last)`.
+   *
+   * @note For each key `k` in `[first, last)`, removes every element with key `k` (i.e., all
+   * `count(k)` key/value pairs) from the multimap. If `k` is not present, this has no effect.
+   * Duplicate keys in `[first, last)` are allowed.
+   *
+   * @note Side-effects:
+   *  - `contains(k) == false`
+   *  - `count(k) == 0`
+   *  - `size()` is reduced by the total number of erased elements
+   *  - Erased slots can be reused by subsequent insertions
+   *
+   * @tparam InputIt Device accessible input iterator whose `value_type` is
+   * convertible to the multimap's `key_type`
+   *
+   * @param first Beginning of the sequence of keys
+   * @param last End of the sequence of keys
+   * @param stream CUDA stream used for the operation
+   *
+   * @throw std::logic_error if a unique erased key sentinel value was not provided at
+   * construction
+   */
+  template <typename InputIt>
+  void erase_async(InputIt first,
+                   InputIt last,
+                   cuda::stream_ref stream = cuda::stream_ref{cudaStream_t{nullptr}});
+
+  /**
    * @brief Indicates whether the keys in the range `[first, last)` are contained in the map.
    *
    * @note This function synchronizes the given stream. For asynchronous execution use

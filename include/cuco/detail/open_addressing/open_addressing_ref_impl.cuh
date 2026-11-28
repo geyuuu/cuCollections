@@ -779,6 +779,120 @@ class open_addressing_ref_impl
   }
 
   /**
+   * @brief Erases all elements whose key is equivalent to the probe key.
+   *
+   * @note Requires a unique erased key sentinel, i.e., `erased_key_sentinel() !=
+   * empty_key_sentinel()`.
+   *
+   * @tparam ProbeKey Probe key type
+   *
+   * @param key The key to search for
+   *
+   * @return Number of elements erased by this call
+   */
+  template <typename ProbeKey>
+  __device__ size_type erase_all(ProbeKey key) noexcept
+  {
+    static_assert(cg_size == 1, "Non-CG operation is incompatible with the current probing scheme");
+#if defined(CUCO_DEBUG)
+    this->debug_assert_valid_probe_key(key);
+    this->debug_assert_erase_supported();
+#endif
+    auto probing_iter =
+      probing_scheme_.template make_iterator<bucket_size>(key, storage_ref_.extent());
+    auto const init_idx  = *probing_iter;
+    size_type num_erased = 0;
+
+    while (true) {
+      auto const bucket_slots = storage_ref_[*probing_iter];
+
+      bool should_return = false;
+      cuda::static_for<bucket_size>([&](auto i) {
+        if (!should_return) {
+          switch (this->predicate_.template operator()<is_insert::NO>(
+            key, this->extract_key(bucket_slots[i()]))) {
+            case detail::equal_result::EMPTY: {
+              should_return = true;
+              break;
+            }
+            case detail::equal_result::EQUAL: {
+              num_erased += this->erase_matched_slot(
+                this->get_slot_ptr(*probing_iter, i()), bucket_slots[i()], key);
+              if constexpr (not allows_duplicates) { should_return = true; }
+              break;
+            }
+            default: break;
+          }
+        }
+      });
+      if (should_return) { return num_erased; }
+
+      ++probing_iter;
+      if (*probing_iter == init_idx) { return num_erased; }
+    }
+  }
+
+  /**
+   * @brief Erases all elements whose key is equivalent to the probe key.
+   *
+   * @note This function uses cooperative group semantics, meaning that every thread erases the
+   * matching elements found in the bucket it probes. The return value is the number of elements
+   * erased by the calling thread; use e.g. `cooperative_groups::reduce` to obtain the group total.
+   *
+   * @note Requires a unique erased key sentinel, i.e., `erased_key_sentinel() !=
+   * empty_key_sentinel()`.
+   *
+   * @tparam ProbeKey Probe key type
+   * @tparam ParentCG Type of parent Cooperative Group
+   *
+   * @param group The Cooperative Group used to perform this operation
+   * @param key The key to search for
+   *
+   * @return Number of elements erased by the current thread
+   */
+  template <typename ProbeKey, typename ParentCG>
+  __device__ size_type erase_all(cooperative_groups::thread_block_tile<cg_size, ParentCG> group,
+                                 ProbeKey key) noexcept
+  {
+#if defined(CUCO_DEBUG)
+    this->debug_assert_valid_probe_key(key);
+    this->debug_assert_erase_supported();
+#endif
+    auto probing_iter =
+      probing_scheme_.template make_iterator<bucket_size>(group, key, storage_ref_.extent());
+    auto const init_idx  = *probing_iter;
+    size_type num_erased = 0;
+    bool should_return   = false;
+
+    while (true) {
+      auto const bucket_slots = storage_ref_[*probing_iter];
+
+      cuda::static_for<bucket_size>([&](auto i) {
+        if (!should_return) {
+          switch (this->predicate_.template operator()<is_insert::NO>(
+            key, this->extract_key(bucket_slots[i()]))) {
+            case detail::equal_result::EMPTY: {
+              should_return = true;
+              break;
+            }
+            case detail::equal_result::EQUAL: {
+              num_erased += this->erase_matched_slot(
+                this->get_slot_ptr(*probing_iter, i()), bucket_slots[i()], key);
+              if constexpr (not allows_duplicates) { should_return = true; }
+              break;
+            }
+            default: break;
+          }
+        }
+      });
+      if (group.any(should_return)) { return num_erased; }
+
+      ++probing_iter;
+      if (*probing_iter == init_idx) { return num_erased; }
+    }
+  }
+
+  /**
    * @brief Indicates whether the probe key `key` was inserted into the container.
    *
    * @note If the probe key `key` was inserted into the container, returns true. Otherwise, returns
@@ -1753,6 +1867,15 @@ class open_addressing_ref_impl
 #endif
   }
 
+  __device__ constexpr void debug_assert_erase_supported() const noexcept
+  {
+#if defined(CUCO_DEBUG)
+    CUCO_DEBUG_ASSERT(
+      !cuco::detail::bitwise_compare(this->erased_key_sentinel(), this->empty_key_sentinel()),
+      "Erase requires an erased key sentinel that differs from the empty key sentinel");
+#endif
+  }
+
   /**
    * @brief Gets a pointer to the slot at the given probing index and intra-bucket index.
    *
@@ -2069,6 +2192,44 @@ class open_addressing_ref_impl
       static_assert(cuco::dependent_false<Value>,
                     "No valid atomic CAS path: 16-byte key in a key-only container must be "
                     "packable (have unique object representations) and target sm_90+.");
+    }
+  }
+
+  /**
+   * @brief Erases a slot that was observed to hold a key equivalent to `key`.
+   *
+   * @note If the erasure fails because the slot content changed in the meantime (e.g., its
+   * payload was updated in place by another thread) while the slot still holds a matching key,
+   * the erasure is retried with the latest slot content.
+   *
+   * @tparam ProbeKey Probe key type
+   *
+   * @param slot_ptr Pointer to the slot to erase
+   * @param expected The observed content of the slot
+   * @param key The probe key
+   *
+   * @return `true` if this call erased the slot, `false` if the slot no longer holds a matching key
+   * (e.g., it has been erased by another thread)
+   */
+  template <typename ProbeKey>
+  __device__ bool erase_matched_slot(value_type* slot_ptr,
+                                     value_type expected,
+                                     ProbeKey key) noexcept
+  {
+    while (true) {
+      switch (this->attempt_insert_stable(slot_ptr, expected, this->erased_slot_sentinel())) {
+        case insert_result::SUCCESS: return true;
+        case insert_result::DUPLICATE: return false;  // already erased by another thread
+        default: {
+          // The CAS re-validates the whole expected content, so a stale or partially updated
+          // snapshot can only cause another retry, never an erroneous erasure.
+          expected = *slot_ptr;
+          if (this->predicate_.template operator()<is_insert::NO>(
+                key, this->extract_key(expected)) != detail::equal_result::EQUAL) {
+            return false;
+          }
+        }
+      }
     }
   }
 

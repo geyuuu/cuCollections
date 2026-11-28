@@ -133,6 +133,7 @@ ConfigureTest(STATIC_MULTIMAP_TEST
     static_multimap/rehash_test.cu
     static_multimap/for_each_test.cu
     static_multimap/for_each_mutable_test.cu
+    static_multimap/erase_test.cu
     static_multimap/retrieve_test.cu
     static_multimap/retrieve_if_test.cu)
 

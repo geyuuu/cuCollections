@@ -481,6 +481,75 @@ template <typename Key,
           typename StorageRef,
           typename... Operators>
 class operator_impl<
+  op::erase_tag,
+  static_multimap_ref<Key, T, Scope, KeyEqual, ProbingScheme, StorageRef, Operators...>> {
+  using base_type = static_multimap_ref<Key, T, Scope, KeyEqual, ProbingScheme, StorageRef>;
+  using ref_type =
+    static_multimap_ref<Key, T, Scope, KeyEqual, ProbingScheme, StorageRef, Operators...>;
+  using size_type = typename base_type::size_type;
+
+  static constexpr auto cg_size = base_type::cg_size;
+
+ public:
+  /**
+   * @brief Erases all elements whose key is equivalent to the probe key.
+   *
+   * @note Requires the multimap to be constructed with an erased key sentinel that differs from
+   * the empty key sentinel.
+   *
+   * @note Erased slots can be reused by subsequent insertions.
+   *
+   * @tparam ProbeKey Probe key type
+   *
+   * @param key The key whose elements are to be erased
+   *
+   * @return Number of elements erased by this call
+   */
+  template <typename ProbeKey>
+  __device__ size_type erase(ProbeKey key) noexcept
+  {
+    auto& ref_ = static_cast<ref_type&>(*this);
+    return ref_.impl_.erase_all(key);
+  }
+
+  /**
+   * @brief Erases all elements whose key is equivalent to the probe key.
+   *
+   * @note This function uses cooperative group semantics, meaning that every thread in `group`
+   * erases the matching elements found in the bucket it probes. Like `count`, the return value is
+   * the number of elements erased by the calling thread; use e.g. `cooperative_groups::reduce` to
+   * obtain the total number of elements erased by the group.
+   *
+   * @note Requires the multimap to be constructed with an erased key sentinel that differs from
+   * the empty key sentinel.
+   *
+   * @note Erased slots can be reused by subsequent insertions.
+   *
+   * @tparam ProbeKey Probe key type
+   * @tparam ParentCG Type of parent Cooperative Group
+   *
+   * @param group The Cooperative Group used to perform this operation
+   * @param key The key whose elements are to be erased
+   *
+   * @return Number of elements erased by the current thread
+   */
+  template <typename ProbeKey, typename ParentCG>
+  __device__ size_type erase(cooperative_groups::thread_block_tile<cg_size, ParentCG> group,
+                             ProbeKey key) noexcept
+  {
+    auto& ref_ = static_cast<ref_type&>(*this);
+    return ref_.impl_.erase_all(group, key);
+  }
+};
+
+template <typename Key,
+          typename T,
+          cuda::thread_scope Scope,
+          typename KeyEqual,
+          typename ProbingScheme,
+          typename StorageRef,
+          typename... Operators>
+class operator_impl<
   op::contains_tag,
   static_multimap_ref<Key, T, Scope, KeyEqual, ProbingScheme, StorageRef, Operators...>> {
   using base_type = static_multimap_ref<Key, T, Scope, KeyEqual, ProbingScheme, StorageRef>;

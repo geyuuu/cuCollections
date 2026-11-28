@@ -191,6 +191,10 @@ struct insert_or_apply_tag {
  *
  * @see @return 'True' if the given element is successfully erased
  *
+ * @note For `cuco::static_multimap`, `erase` removes all elements whose key is equivalent to
+ * `key` and returns the number of erased elements (`size_type`) instead of a `bool`. In the
+ * cooperative overload, every thread returns the number of elements it erased.
+ *
  */
 struct erase_tag {
 } inline constexpr erase;  ///< `cuco::erase` operator
@@ -413,8 +417,8 @@ struct for_each_tag {
  * multiple threads concurrently (e.g., the same key is probed more than once), the callback must
  * use atomic operations (e.g., `cuda::atomic_ref`) on the fields it modifies.
  *
- * @note Running `for_each_mutable` concurrently with insertions of the same key is undefined
- * behavior.
+ * @note Running `for_each_mutable` concurrently with insertions or erasures of the same key is
+ * undefined behavior.
  *
  * @note Synchronizing `group` within `callback_op` is undefined behavior.
  *
