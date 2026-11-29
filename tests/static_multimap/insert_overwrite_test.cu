@@ -23,21 +23,49 @@
 
 using counter_type = cuda::atomic<std::size_t, cuda::thread_scope_system>;
 
-// Approves slots with an odd payload if `approve_odd` is set. Counts the calls on empty slots,
-// which must never happen.
+// Approves slots with an odd payload if `approve_odd` is set. Counts the calls on empty or erased
+// slots, which must never happen.
 template <typename Key>
 struct odd_payload_is_stale {
   bool approve_odd;
   Key empty_key;
+  Key erased_key;
   counter_type* sentinel_calls;
 
   template <typename Slot>
   __device__ bool operator()(Slot const& slot) const noexcept
   {
-    if (slot.first == empty_key) { sentinel_calls->fetch_add(1, cuda::memory_order_relaxed); }
+    if (slot.first == empty_key or slot.first == erased_key) {
+      sentinel_calls->fetch_add(1, cuda::memory_order_relaxed);
+    }
     return approve_odd and slot.second % 2 != 0;
   }
 };
+
+// Sets the payload of every entry with the given keys to twice the key, i.e., makes it fresh
+template <class Ref, class InputIt>
+CUCO_KERNEL void refresh_payloads(Ref ref, InputIt first, std::size_t n)
+{
+  constexpr auto cg_size = Ref::cg_size;
+  auto const loop_stride = cuco::detail::grid_stride() / cg_size;
+  auto idx               = cuco::detail::global_thread_id() / cg_size;
+
+  auto const refresh = [] __device__(auto it) {
+    using mapped_type = cuda::std::remove_cvref_t<decltype(it->second)>;
+    it->second        = static_cast<mapped_type>(2 * it->first);
+  };
+
+  while (idx < n) {
+    if constexpr (cg_size == 1) {
+      ref.for_each_mutable(*(first + idx), refresh);
+    } else {
+      auto const tile =
+        cuco::test::cg::tiled_partition<cg_size>(cuco::test::cg::this_thread_block());
+      ref.for_each_mutable(tile, *(first + idx), refresh);
+    }
+    idx += loop_stride;
+  }
+}
 
 template <class Ref, class InputIt, class CanOverwrite>
 CUCO_KERNEL void insert_overwrite(
@@ -86,9 +114,13 @@ TEMPLATE_TEST_CASE_SIG(
                                    cuco::linear_probing<CGSize, cuco::default_hash_function<Key>>,
                                    cuco::double_hashing<CGSize, cuco::default_hash_function<Key>>>;
 
+  constexpr Key empty_key{-1};
+  constexpr Key erased_key{-2};
+
   auto map = cuco::static_multimap{std::size_t{10'000},
-                                   cuco::empty_key<Key>{-1},
+                                   cuco::empty_key<Key>{empty_key},
                                    cuco::empty_value<Value>{-1},
+                                   cuco::erased_key<Key>{erased_key},
                                    {},
                                    probe{},
                                    {},
@@ -109,7 +141,7 @@ TEMPLATE_TEST_CASE_SIG(
       map.ref(cuco::insert),
       first,
       n,
-      odd_payload_is_stale<Key>{approve_odd, Key{-1}, sentinel_calls},
+      odd_payload_is_stale<Key>{approve_odd, empty_key, erased_key, sentinel_calls},
       num_inserted);
     CUCO_CUDA_TRY(cudaDeviceSynchronize());
     return num_inserted->load();
@@ -168,6 +200,43 @@ TEMPLATE_TEST_CASE_SIG(
   {
     REQUIRE(insert(new_pairs, num_stale, false) == 0);
     REQUIRE(map.count(odd_keys, odd_keys + num_stale) == num_stale);
+  }
+
+  SECTION("Erased slots are reused without calling the predicate on them")
+  {
+    map.erase(odd_keys, odd_keys + num_stale);
+    REQUIRE(map.size() == num_fresh);
+
+    REQUIRE(insert(new_pairs, num_stale, true) == num_stale);
+    REQUIRE(map.size() == capacity);
+    REQUIRE(map.count(odd_keys, odd_keys + num_stale) == 0);
+    REQUIRE(map.count(even_keys, even_keys + num_fresh) == num_fresh);
+    REQUIRE(map.count(new_keys, new_keys + num_stale) == num_stale);
+
+    // Entries written into reused slots can be erased again
+    map.erase(new_keys, new_keys + num_stale);
+    REQUIRE(map.size() == num_fresh);
+  }
+
+  SECTION("Payloads refreshed in place by for_each_mutable are not overwritten")
+  {
+    // Refresh the first half of the stale entries, which leaves `num_stale - num_refreshed` of
+    // them stale
+    auto const num_refreshed = num_stale / 2;
+    refresh_payloads<<<cuco::detail::grid_size(num_refreshed, CGSize),
+                       cuco::detail::default_block_size()>>>(
+      map.ref(cuco::for_each_mutable), odd_keys, num_refreshed);
+    CUCO_CUDA_TRY(cudaDeviceSynchronize());
+
+    // On a full table, every insertion succeeds until the remaining stale slots are used up
+    REQUIRE(insert(new_pairs, num_stale, true) == num_stale - num_refreshed);
+    REQUIRE(map.size() == capacity);
+
+    auto const stale_keys = odd_keys + num_refreshed;
+    REQUIRE(map.count(odd_keys, odd_keys + num_refreshed) == num_refreshed);
+    REQUIRE(map.count(stale_keys, stale_keys + (num_stale - num_refreshed)) == 0);
+    REQUIRE(map.count(even_keys, even_keys + num_fresh) == num_fresh);
+    REQUIRE(map.count(new_keys, new_keys + num_stale) == num_stale - num_refreshed);
   }
 
   REQUIRE(sentinel_calls->load() == 0);

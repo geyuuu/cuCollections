@@ -441,7 +441,8 @@ struct for_each_tag {
  * use atomic operations (e.g., `cuda::atomic_ref`) on the fields it modifies.
  *
  * @note Running `for_each_mutable` concurrently with insertions or erasures of the same key is
- * undefined behavior.
+ * undefined behavior. This includes insertions with a `can_overwrite` predicate (see
+ * `insert_tag`) that may approve a slot holding that key, regardless of the key being inserted.
  *
  * @note Synchronizing `group` within `callback_op` is undefined behavior.
  *
