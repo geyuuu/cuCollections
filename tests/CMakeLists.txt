@@ -61,6 +61,7 @@ ConfigureTest(STATIC_SET_TEST
     static_set/for_each_test.cu
     static_set/heterogeneous_lookup_test.cu
     static_set/insert_and_find_test.cu
+    static_set/insert_overwrite_test.cu
     static_set/large_input_test.cu
     static_set/retrieve_test.cu
     static_set/retrieve_all_test.cu
@@ -83,6 +84,7 @@ ConfigureTest(STATIC_MAP_TEST
     static_map/hash_test.cu
     static_map/heterogeneous_lookup_test.cu
     static_map/insert_and_find_test.cu
+    static_map/insert_overwrite_test.cu
     static_map/insert_or_assign_test.cu
     static_map/insert_or_apply_test.cu
     static_map/insert_overload_test.cu
@@ -129,6 +131,7 @@ ConfigureTest(STATIC_MULTIMAP_TEST
     static_multimap/heterogeneous_lookup_test.cu
     static_multimap/insert_contains_test.cu
     static_multimap/insert_if_test.cu
+    static_multimap/insert_overwrite_test.cu
     static_multimap/multiplicity_test.cu
     static_multimap/rehash_test.cu
     static_multimap/for_each_test.cu

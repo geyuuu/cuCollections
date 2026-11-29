@@ -471,6 +471,57 @@ class operator_impl<
       return ref_.impl_.template insert<false>(group, value);
     }
   }
+
+  /**
+   * @brief Inserts an element, reusing the first probed slot that is empty, erased, or approved by
+   * `can_overwrite`.
+   *
+   * @note `can_overwrite` is called with a copy of each probed slot that is neither empty nor
+   * erased. The slot is overwritten with a single CAS, i.e., only if it still holds the approved
+   * content.
+   *
+   * @note Requires `sizeof(value_type) <= 8`, or a 16-byte `value_type` without padding on sm_90+.
+   *
+   * @tparam Value Input type which is convertible to 'value_type'
+   * @tparam CanOverwrite Unary predicate type callable with a `value_type const&` slot
+   *
+   * @param value The element to insert
+   * @param can_overwrite Predicate deciding whether an occupied slot may be overwritten
+   *
+   * @return True if the given element is successfully inserted
+   */
+  template <typename Value, typename CanOverwrite>
+  __device__ bool insert(Value value, CanOverwrite const& can_overwrite) noexcept
+  {
+    ref_type& ref_ = static_cast<ref_type&>(*this);
+    return ref_.impl_.insert(value, can_overwrite);
+  }
+
+  /**
+   * @brief Inserts an element, reusing the first probed slot that is empty, erased, or approved by
+   * `can_overwrite`.
+   *
+   * @note See the non-CG overload for the semantics and requirements of `can_overwrite`.
+   *
+   * @tparam Value Input type which is convertible to 'value_type'
+   * @tparam CanOverwrite Unary predicate type callable with a `value_type const&` slot
+   * @tparam ParentCG Type of parent Cooperative Group
+   *
+   * @param group The Cooperative Group used to perform group insert
+   * @param value The element to insert
+   * @param can_overwrite Predicate deciding whether an occupied slot may be overwritten
+   *
+   * @return True if the given element is successfully inserted
+   */
+  template <typename Value, typename CanOverwrite, typename ParentCG>
+  __device__ bool insert(cooperative_groups::thread_block_tile<cg_size, ParentCG> group,
+                         Value value,
+                         CanOverwrite const& can_overwrite) noexcept
+  {
+    auto& ref_ = static_cast<ref_type&>(*this);
+    // Reusing an occupied slot compares against its observed content, as for erased slots
+    return ref_.impl_.template insert<true>(group, value, can_overwrite);
+  }
 };
 
 template <typename Key,
