@@ -57,6 +57,27 @@ struct bucket_probing_results {
 };
 
 /**
+ * @brief Default slot overwrite predicate of insertions: no occupied slot may be overwritten.
+ *
+ * With this predicate, an insertion only claims empty or erased slots. Passing it to an insert
+ * function selects the exact same code path as the overloads without a predicate.
+ */
+struct never_overwrite {
+  /**
+   * @brief Indicates that the given slot may not be overwritten.
+   *
+   * @tparam Slot Slot type
+   *
+   * @return `false`
+   */
+  template <typename Slot>
+  __host__ __device__ constexpr bool operator()(Slot const&) const noexcept
+  {
+    return false;
+  }
+};
+
+/**
  * @brief Common device non-owning "ref" implementation class.
  *
  * @note This class should NOT be used directly.
@@ -95,6 +116,11 @@ class open_addressing_ref_impl
 
   /// Flag indicating whether duplicate keys are allowed or not
   static constexpr auto allows_duplicates = AllowsDuplicates;
+
+  /// Determines if an insertion with the given overwrite predicate may claim occupied slots
+  template <typename CanOverwrite>
+  static constexpr bool overwrites_slots =
+    not cuda::std::is_same_v<cuda::std::remove_cvref_t<CanOverwrite>, never_overwrite>;
 
   // TODO: how to re-enable this check?
   // static_assert(is_bucket_extent_v<typename StorageRef::extent_type>,
@@ -356,14 +382,28 @@ class open_addressing_ref_impl
   /**
    * @brief Inserts an element.
    *
+   * @note Besides empty and erased slots, the insertion claims the first probed slot `s` for which
+   * `can_overwrite(s)` returns `true`, and replaces its content with `value`. `can_overwrite` is
+   * only invoked on slots that are neither empty nor erased, with a copy of the whole slot (key and
+   * payload). A reused slot is replaced with a single CAS over the whole slot, so the replacement
+   * only takes effect if the slot still holds the exact content `can_overwrite` approved.
+   *
+   * @note A non-default `can_overwrite` requires slots that can be swapped with a single CAS:
+   * `sizeof(value_type) <= 8`, or a 16-byte `value_type` without padding on sm_90+.
+   *
+   * @note For containers with unique keys, a reused slot that precedes an existing equivalent key
+   * in the probing sequence leads to a duplicate key, as is the case for erased slots.
+   *
    * @tparam Value Input type which is convertible to 'value_type'
+   * @tparam CanOverwrite Unary predicate type callable with a `value_type const&` slot
    *
    * @param value The element to insert
+   * @param can_overwrite Predicate deciding whether an occupied slot may be overwritten
    *
    * @return True if the given element is successfully inserted
    */
-  template <typename Value>
-  __device__ bool insert(Value value) noexcept
+  template <typename Value, typename CanOverwrite = never_overwrite>
+  __device__ bool insert(Value value, CanOverwrite const& can_overwrite = {}) noexcept
   {
     static_assert(cg_size == 1, "Non-CG operation is incompatible with the current probing scheme");
 
@@ -381,8 +421,7 @@ class open_addressing_ref_impl
       auto const bucket_slots = storage_ref_[*probing_iter];
 
       for (auto& slot_content : bucket_slots) {
-        auto const eq_res = this->predicate_.template operator()<is_insert::YES>(
-          key, this->extract_key(slot_content));
+        auto const eq_res = this->insert_slot_state(key, slot_content, can_overwrite);
 
         if constexpr (not allows_duplicates) {
           // If the key is already in the container, return false
@@ -390,8 +429,10 @@ class open_addressing_ref_impl
         }
         if (eq_res == detail::equal_result::AVAILABLE) {
           auto const intra_bucket_index = cuda::std::distance(bucket_slots.begin(), &slot_content);
-          switch (attempt_insert(
-            this->get_slot_ptr(*probing_iter, intra_bucket_index), slot_content, val)) {
+          switch (attempt_insert(this->get_slot_ptr(*probing_iter, intra_bucket_index),
+                                 slot_content,
+                                 val,
+                                 can_overwrite)) {
             case insert_result::DUPLICATE: {
               if constexpr (allows_duplicates) {
                 [[fallthrough]];
@@ -415,17 +456,26 @@ class open_addressing_ref_impl
   /**
    * @brief Inserts an element.
    *
+   * @note See the non-CG overload for the semantics and requirements of `can_overwrite`.
+   *
+   * @tparam SupportsErase Flag indicating whether the container may contain erased slots
    * @tparam Value Input type which is convertible to 'value_type'
    * @tparam ParentCG Type of parent Cooperative Group
+   * @tparam CanOverwrite Unary predicate type callable with a `value_type const&` slot
    *
    * @param group The Cooperative Group used to perform group insert
    * @param value The element to insert
+   * @param can_overwrite Predicate deciding whether an occupied slot may be overwritten
    *
    * @return True if the given element is successfully inserted
    */
-  template <bool SupportsErase, typename Value, typename ParentCG>
+  template <bool SupportsErase,
+            typename Value,
+            typename ParentCG,
+            typename CanOverwrite = never_overwrite>
   __device__ bool insert(cooperative_groups::thread_block_tile<cg_size, ParentCG> group,
-                         Value value) noexcept
+                         Value value,
+                         CanOverwrite const& can_overwrite = {}) noexcept
   {
     auto const val = this->heterogeneous_value(value);
 #if defined(CUCO_DEBUG)
@@ -443,8 +493,7 @@ class open_addressing_ref_impl
         bucket_probing_results result{detail::equal_result::UNEQUAL, -1};
         cuda::static_for<bucket_size>([&](auto i) {
           if (result.state_ == detail::equal_result::UNEQUAL) {
-            switch (this->predicate_.template operator()<is_insert::YES>(
-              key, this->extract_key(bucket_slots[i()]))) {
+            switch (this->insert_slot_state(key, bucket_slots[i()], can_overwrite)) {
               case detail::equal_result::AVAILABLE:
                 result = bucket_probing_results{detail::equal_result::AVAILABLE, i()};
                 break;
@@ -471,10 +520,13 @@ class open_addressing_ref_impl
         auto const src_lane = __ffs(group_contains_available) - 1;
         auto status         = insert_result::CONTINUE;
         if (group.thread_rank() == src_lane) {
-          if constexpr (SupportsErase) {
+          // An erased or reused slot does not hold the empty sentinel, so compare against the
+          // observed slot content instead
+          if constexpr (SupportsErase or overwrites_slots<CanOverwrite>) {
             status = attempt_insert(this->get_slot_ptr(*probing_iter, intra_bucket_index),
                                     bucket_slots[intra_bucket_index],
-                                    val);
+                                    val,
+                                    can_overwrite);
           } else {
             status = attempt_insert(this->get_slot_ptr(*probing_iter, intra_bucket_index),
                                     this->empty_slot_sentinel(),
@@ -1987,6 +2039,38 @@ class open_addressing_ref_impl
   }
 
   /**
+   * @brief Classifies a slot for an insertion of `key`.
+   *
+   * @note An empty or erased slot is `AVAILABLE`. Otherwise, the slot is `AVAILABLE` if
+   * `can_overwrite(slot)` returns `true`, and `EQUAL` or `UNEQUAL` as determined by the key
+   * equality predicate if it does not.
+   *
+   * @tparam ProbeKey Input type which is convertible to 'key_type'
+   * @tparam CanOverwrite Unary predicate type callable with a `value_type const&` slot
+   *
+   * @param key The key to insert
+   * @param slot The observed slot content
+   * @param can_overwrite Predicate deciding whether an occupied slot may be overwritten
+   *
+   * @return Slot state for the insertion
+   */
+  template <typename ProbeKey, typename CanOverwrite>
+  [[nodiscard]] __device__ constexpr detail::equal_result insert_slot_state(
+    ProbeKey const& key,
+    value_type const& slot,
+    [[maybe_unused]] CanOverwrite const& can_overwrite) const noexcept
+  {
+    auto const state =
+      this->predicate_.template operator()<is_insert::YES>(key, this->extract_key(slot));
+    if constexpr (overwrites_slots<CanOverwrite>) {
+      if (state != detail::equal_result::AVAILABLE and can_overwrite(slot)) {
+        return detail::equal_result::AVAILABLE;
+      }
+    }
+    return state;
+  }
+
+  /**
    * @brief Inserts the specified element with one single CAS operation.
    *
    * @tparam Value Input type which is convertible to 'value_type'
@@ -2154,6 +2238,99 @@ class open_addressing_ref_impl
                     "No valid atomic CAS path: 16-byte key in a key-only container must be "
                     "packable (have unique object representations) and target sm_90+.");
     }
+  }
+
+  /**
+   * @brief Attempts to insert an element into a slot that is empty, erased, or that may be
+   * overwritten according to `can_overwrite`.
+   *
+   * @note With the default `never_overwrite` predicate, this is the same as `attempt_insert`
+   * without a predicate.
+   *
+   * @tparam Value Input type which is convertible to 'value_type'
+   * @tparam CanOverwrite Unary predicate type callable with a `value_type const&` slot
+   *
+   * @param address Pointer to the slot in memory
+   * @param expected Element to compare against
+   * @param desired Element to insert
+   * @param can_overwrite Predicate deciding whether an occupied slot may be overwritten
+   *
+   * @return Result of this operation, i.e., success/continue/duplicate
+   */
+  template <typename Value, typename CanOverwrite>
+  [[nodiscard]] __device__ insert_result
+  attempt_insert(value_type* address,
+                 value_type expected,
+                 Value desired,
+                 [[maybe_unused]] CanOverwrite const& can_overwrite) noexcept
+  {
+    if constexpr (not overwrites_slots<CanOverwrite>) {
+      return this->attempt_insert(address, expected, desired);
+    } else if constexpr (sizeof(value_type) <= 8) {
+      return this->attempt_overwrite(address, expected, desired, can_overwrite);
+    }
+#if (__CUDA_ARCH__ >= 900)
+    else if constexpr (cuco::detail::is_packable<value_type>()) {
+      return this->attempt_overwrite(address, expected, desired, can_overwrite);
+    }
+#endif
+    else {
+      // The key-then-payload CAS paths assume that the old payload is the empty payload sentinel.
+      // Using them on an occupied slot would either never complete or expose the new key with the
+      // old payload.
+      static_assert(cuco::dependent_false<CanOverwrite>,
+                    "Overwriting occupied slots requires a slot type that can be replaced with a "
+                    "single CAS: at most 8 bytes, or 16 bytes with unique object representations "
+                    "on sm_90+.");
+    }
+  }
+
+  /**
+   * @brief Replaces the content of a slot with a single CAS over the whole slot.
+   *
+   * @note The CAS succeeds only if the slot still holds `expected`. If it fails, the current slot
+   * content is classified again: the CAS is retried while the slot remains available (empty,
+   * erased, or approved by `can_overwrite`). This avoids reporting a duplicate for a slot whose
+   * equivalent key may still be overwritten.
+   *
+   * @tparam Value Input type which is convertible to 'value_type'
+   * @tparam CanOverwrite Unary predicate type callable with a `value_type const&` slot
+   *
+   * @param address Pointer to the slot in memory
+   * @param expected Observed slot content that was classified as available
+   * @param desired Element to insert
+   * @param can_overwrite Predicate deciding whether an occupied slot may be overwritten
+   *
+   * @return Result of this operation, i.e., success/continue/duplicate
+   */
+  template <typename Value, typename CanOverwrite>
+  [[nodiscard]] __device__ insert_result
+  attempt_overwrite(value_type* address,
+                    value_type expected,
+                    Value desired,
+                    CanOverwrite const& can_overwrite) noexcept
+  {
+    using packed_type = cuco::detail::packed_t<value_type>;
+
+    auto const key          = this->extract_key(desired);
+    auto const desired_slot = this->native_value(desired);
+
+    auto* slot_ptr          = reinterpret_cast<packed_type*>(address);
+    auto* expected_ptr      = reinterpret_cast<packed_type*>(&expected);
+    auto const* desired_ptr = reinterpret_cast<packed_type const*>(&desired_slot);
+
+    auto slot_ref = cuda::atomic_ref<packed_type, Scope>{*slot_ptr};
+
+    while (not slot_ref.compare_exchange_strong(
+      *expected_ptr, *desired_ptr, cuda::memory_order_relaxed)) {
+      // `expected` now holds the current slot content
+      switch (this->insert_slot_state(key, expected, can_overwrite)) {
+        case detail::equal_result::AVAILABLE: continue;
+        case detail::equal_result::EQUAL: return insert_result::DUPLICATE;
+        default: return insert_result::CONTINUE;
+      }
+    }
+    return insert_result::SUCCESS;
   }
 
   /**

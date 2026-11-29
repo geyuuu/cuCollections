@@ -42,6 +42,19 @@ inline namespace op {
 /**
  * @brief Tag type for `insert` operator
  *
+ * An insertion claims the first probed slot that is empty or erased. The overloads taking
+ * `can_overwrite` additionally claim the first probed slot `s`, which is neither empty nor erased,
+ * for which `can_overwrite(s)` returns `true`, and replace its content (key and payload) with
+ * `value`. The replacement is a single CAS over the whole slot, so it only takes effect if the slot
+ * still holds the content that `can_overwrite` approved.
+ *
+ * @note The overloads taking `can_overwrite` require a slot type that can be replaced with a single
+ * CAS: `sizeof(value_type) <= 8`, or a 16-byte `value_type` with unique object representations on
+ * sm_90+.
+ *
+ * @note For containers with unique keys, reusing a slot that precedes an existing equivalent key
+ * in the probing sequence leads to a duplicate key, as is the case for erased slots.
+ *
  * API Signature:
  * ```cpp
  * template <typename Value>
@@ -50,14 +63,24 @@ inline namespace op {
  * template <typename Value, typename ParentCG>
  * __device__ bool insert(cooperative_groups::thread_block_tile<cg_size, ParentCG> group,
  *                        Value const& value) noexcept
+ *
+ * template <typename Value, typename CanOverwrite>
+ * __device__ bool insert(Value const& value, CanOverwrite const& can_overwrite) noexcept
+ *
+ * template <typename Value, typename CanOverwrite, typename ParentCG>
+ * __device__ bool insert(cooperative_groups::thread_block_tile<cg_size, ParentCG> group,
+ *                        Value const& value,
+ *                        CanOverwrite const& can_overwrite) noexcept
  * ```
  *
  * Where:
  * @see @tparam Value Input type which is convertible to the container's `value_type`
+ * @see @tparam CanOverwrite Unary predicate type callable with a `value_type const&` slot
  * @see @tparam ParentCG Type of parent Cooperative Group
  *
  * @see @param group The Cooperative Group used to perform this operation
  * @see @param value The element to insert
+ * @see @param can_overwrite Predicate deciding whether an occupied slot may be overwritten
  *
  * @see @return `True` iff the given element is successfully inserted
  *
