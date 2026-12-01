@@ -170,3 +170,24 @@ ConfigureTest(BLOOM_FILTER_TEST
 ConfigureTest(ROARING_BITMAP_TEST
     roaring_bitmap/contains_test.cu
     roaring_bitmap/build_test.cu)
+
+###################################################################################################
+# - parquet persistence tests (requires libcudf) ---------------------------------------------------
+if(CUCO_BUILD_PARQUET)
+    ConfigureTest(PARQUET_TEST
+        parquet/static_set_test.cu
+        parquet/static_map_test.cu
+        parquet/static_multimap_test.cu
+        parquet/struct_fields_test.cu)
+    target_link_libraries(PARQUET_TEST PRIVATE cuco::parquet)
+endif()
+
+# Large scale (GB) correctness / peak memory check, run manually:
+#   ./build/tests/PARQUET_STRESS <map64|set_huge|pixel> <num_entries> [file_dir] [batch_rows] [chunk_rows]
+if(CUCO_BUILD_PARQUET)
+    add_executable(PARQUET_STRESS parquet/large_scale_stress.cu)
+    target_link_libraries(PARQUET_STRESS PRIVATE cuco cuco::parquet CUDA::cudart)
+    target_include_directories(PARQUET_STRESS PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    set_target_properties(PARQUET_STRESS PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests")
+    cuco_set_common_compile_options(PARQUET_STRESS)
+endif()

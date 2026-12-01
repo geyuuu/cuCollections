@@ -44,3 +44,9 @@ ConfigureExample(ROARING_BITMAP_HOST_BULK_FROM_INDICES_EXAMPLE
                  "${CMAKE_CURRENT_SOURCE_DIR}/roaring_bitmap/host_bulk_from_indices_example.cu")
 ConfigureExample(ROARING_BITMAP_HOST_BULK_FROM_SERIALIZED_EXAMPLE
                  "${CMAKE_CURRENT_SOURCE_DIR}/roaring_bitmap/host_bulk_from_serialized_example.cu")
+
+if(CUCO_BUILD_PARQUET)
+    ConfigureExample(STATIC_MAP_PARQUET_PERSISTENCE_EXAMPLE
+                     "${CMAKE_CURRENT_SOURCE_DIR}/static_map/parquet_persistence_example.cu")
+    target_link_libraries(STATIC_MAP_PARQUET_PERSISTENCE_EXAMPLE PRIVATE cuco::parquet)
+endif()

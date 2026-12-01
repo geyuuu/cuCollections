@@ -38,6 +38,8 @@ option(BUILD_TESTS "Configure CMake to build tests" ${default_build_option_state
 option(BUILD_BENCHMARKS "Configure CMake to build (google) benchmarks" ${default_build_option_state})
 option(BUILD_EXAMPLES "Configure CMake to build examples" ${default_build_option_state})
 option(INSTALL_CUCO "Enable CMake install rules for cuco" ${default_build_option_state})
+option(CUCO_BUILD_PARQUET
+       "Build cuco::parquet, the libcudf-based Parquet persistence of <cuco/parquet.cuh>" OFF)
 
 # Write the version header
 rapids_cmake_write_version_file(include/cuco/version_config.hpp)
@@ -78,6 +80,14 @@ target_include_directories(cuco INTERFACE
                 $<INSTALL_INTERFACE:include>)
 target_link_libraries(cuco INTERFACE CCCL::CCCL CUDA::toolkit)
 target_compile_features(cuco INTERFACE cxx_std_17 cuda_std_17)
+
+###################################################################################################
+# - Optional libcudf-based Parquet persistence (cuco::parquet) ------------------------------------
+
+if(CUCO_BUILD_PARQUET)
+  include(GNUInstallDirs)
+  include(${CMAKE_CURRENT_LIST_DIR}/cmake/parquet.cmake)
+endif()
 
 ###################################################################################################
 # - Optionally download RoaringFormatSpec test data -----------------------------------------------
